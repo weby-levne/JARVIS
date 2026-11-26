@@ -35,6 +35,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.ai.GeminiClient
 import com.jarvis.assistant.ai.GeminiMessage
+import com.jarvis.assistant.commands.JarvisCommandExecutor
+import com.jarvis.assistant.commands.JarvisCommandParser
+import com.jarvis.assistant.conversation.ConversationManager
+import com.jarvis.assistant.conversation.ConversationResult
 import com.jarvis.assistant.security.ApiKeyStore
 import com.jarvis.assistant.voice.VoiceController
 import kotlinx.coroutines.launch
@@ -89,10 +93,19 @@ private fun JarvisApp(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
 
+    val executor = remember(context) {
+        JarvisCommandExecutor(context.applicationContext)
+    }
+
+    val conversationManager = remember {
+        ConversationManager(JarvisCommandParser())
+    }
+
     val messages = remember {
         mutableStateListOf(
             ChatMessage(
-                "Ahoj! Jsem JARVIS, tvůj osobní AI asistent. S čím ti dnes mohu pomoci?",
+                "Ahoj! Jsem JARVIS, tvůj osobní AI asistent. " +
+                    "Mohu ovládat telefon lokálně nebo využít online AI.",
                 false
             )
         )
@@ -101,10 +114,14 @@ private fun JarvisApp(
     var input by rememberSaveable { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var isListening by remember { mutableStateOf(false) }
-    var apiKeyConfigured by remember { mutableStateOf(apiKeyStore.hasApiKey()) }
+    var apiKeyConfigured by remember {
+        mutableStateOf(apiKeyStore.hasApiKey())
+    }
     var showSettings by remember { mutableStateOf(false) }
     var apiKeyInput by rememberSaveable { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var confirmationQuestion by remember { mutableStateOf<String?>(null) }
+    var voiceSubmission by remember { mutableStateOf<String?>(null) }
 
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -113,7 +130,7 @@ private fun JarvisApp(
         VoiceController(
             context = context,
             onResult = { recognizedText ->
-                input = recognizedText
+                voiceSubmission = recognizedText
                 errorMessage = null
             },
             onError = { error ->
@@ -142,6 +159,125 @@ private fun JarvisApp(
             }
         }
 
+    fun addAssistantMessage(
+        text: String,
+        speak: Boolean = true
+    ) {
+        messages.add(ChatMessage(text, false))
+
+        if (speak) {
+            voiceController.speak(text)
+        }
+    }
+
+    fun executeConfirmed(accepted: Boolean) {
+        val result = conversationManager.confirm(accepted)
+        confirmationQuestion = null
+
+        when (result) {
+            is ConversationResult.Execute -> {
+                addAssistantMessage(
+                    executor.execute(result.command)
+                )
+            }
+
+            is ConversationResult.Cancelled -> {
+                addAssistantMessage(result.message)
+            }
+
+            is ConversationResult.Ask -> {
+                addAssistantMessage(result.question)
+            }
+
+            else -> Unit
+        }
+    }
+
+    fun processInput(rawInput: String) {
+        val prompt = rawInput.trim()
+
+        if (prompt.isEmpty() || isLoading) return
+
+        input = ""
+        errorMessage = null
+
+        messages.add(ChatMessage(prompt, true))
+
+        when (val result = conversationManager.process(prompt)) {
+
+            is ConversationResult.Execute -> {
+                addAssistantMessage(
+                    executor.execute(result.command)
+                )
+            }
+
+            is ConversationResult.Confirm -> {
+                confirmationQuestion = result.question
+                addAssistantMessage(result.question)
+            }
+
+            is ConversationResult.Ask -> {
+                addAssistantMessage(result.question)
+            }
+
+            is ConversationResult.Cancelled -> {
+                confirmationQuestion = null
+                addAssistantMessage(result.message)
+            }
+
+            is ConversationResult.Unknown -> {
+                if (!apiKeyStore.hasApiKey()) {
+                    addAssistantMessage(
+                        "Tento dotaz vyžaduje online AI. " +
+                            "Nastav Gemini API klíč v nastavení. " +
+                            "Lokální ovládání telefonu funguje i bez něj."
+                    )
+                    return
+                }
+
+                val history = messages.dropLast(1).map {
+                    GeminiMessage(
+                        role = if (it.isUser) "user" else "model",
+                        text = it.text
+                    )
+                }
+
+                isLoading = true
+
+                scope.launch {
+                    try {
+                        val response = geminiClient.generateReply(
+                            prompt = prompt,
+                            history = history
+                        )
+
+                        addAssistantMessage(response)
+
+                    } catch (exception: Exception) {
+                        errorMessage = exception.message
+                            ?: "Nepodařilo se spojit s Gemini."
+
+                        addAssistantMessage(
+                            "Omlouvám se, online AI teď není dostupná.",
+                            false
+                        )
+                    } finally {
+                        isLoading = false
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(voiceSubmission) {
+        val spokenText = voiceSubmission
+
+        if (!spokenText.isNullOrBlank()) {
+            voiceSubmission = null
+            processInput(spokenText)
+        }
+    }
+
     fun startVoiceInput() {
         val permission = ContextCompat.checkSelfPermission(
             context,
@@ -161,47 +297,9 @@ private fun JarvisApp(
         }
     }
 
-    fun sendMessage() {
-        val prompt = input.trim()
-        if (prompt.isEmpty() || isLoading) return
-
-        if (!apiKeyConfigured) {
-            showSettings = true
-            errorMessage = "Nejdříve nastav svůj Gemini API klíč."
-            return
-        }
-
-        val history = messages.map {
-            GeminiMessage(
-                role = if (it.isUser) "user" else "model",
-                text = it.text
-            )
-        }
-
-        messages.add(ChatMessage(prompt, true))
-        input = ""
-        errorMessage = null
-        isLoading = true
-
-        scope.launch {
-            try {
-                val response = geminiClient.generateReply(
-                    prompt = prompt,
-                    history = history
-                )
-                messages.add(ChatMessage(response, false))
-                voiceController.speak(response)
-            } catch (exception: Exception) {
-                errorMessage = exception.message
-                    ?: "Nepodařilo se spojit s Gemini."
-            } finally {
-                isLoading = false
-            }
-        }
-    }
-
     LaunchedEffect(messages.size, isLoading) {
         val target = messages.size - 1 + if (isLoading) 1 else 0
+
         if (target >= 0) {
             listState.animateScrollToItem(target)
         }
@@ -243,19 +341,26 @@ private fun JarvisApp(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 2.sp
                     )
+
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier
                                 .size(7.dp)
                                 .background(
-                                    if (apiKeyConfigured) Color(0xFF35E69A)
+                                    if (apiKeyConfigured)
+                                        Color(0xFF35E69A)
                                     else Color(0xFFFFB547),
                                     CircleShape
                                 )
                         )
+
                         Spacer(Modifier.width(6.dp))
+
                         Text(
-                            if (apiKeyConfigured) "ONLINE AI" else "NASTAVENÍ VYŽADOVÁNO",
+                            if (apiKeyConfigured)
+                                "LOCAL + ONLINE AI"
+                            else
+                                "LOCAL AI AKTIVNÍ",
                             color = JarvisSecondary,
                             fontSize = 10.sp,
                             letterSpacing = 1.sp
@@ -289,7 +394,10 @@ private fun JarvisApp(
                         it,
                         color = Color(0xFFFF7B86),
                         fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        modifier = Modifier.padding(
+                            horizontal = 8.dp,
+                            vertical = 5.dp
+                        )
                     )
                 }
 
@@ -311,7 +419,9 @@ private fun JarvisApp(
                             imeAction = ImeAction.Send
                         ),
                         keyboardActions = KeyboardActions(
-                            onSend = { sendMessage() }
+                            onSend = {
+                                processInput(input)
+                            }
                         ),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = JarvisPrimary,
@@ -328,20 +438,28 @@ private fun JarvisApp(
                         onClick = { startVoiceInput() },
                         modifier = Modifier.size(46.dp),
                         colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = if (isListening) Color(0xFFFF5364) else Color(0xFF12243A),
-                            contentColor = if (isListening) Color.White else JarvisPrimary
+                            containerColor = if (isListening)
+                                Color(0xFFFF5364)
+                            else
+                                Color(0xFF12243A),
+                            contentColor = if (isListening)
+                                Color.White
+                            else
+                                JarvisPrimary
                         )
                     ) {
                         Icon(
                             Icons.Default.Mic,
-                            contentDescription = if (isListening) "Zastavit mikrofon" else "Mikrofon"
+                            contentDescription = "Mikrofon"
                         )
                     }
 
                     Spacer(Modifier.width(5.dp))
 
                     FilledIconButton(
-                        onClick = { sendMessage() },
+                        onClick = {
+                            processInput(input)
+                        },
                         enabled = input.isNotBlank() && !isLoading,
                         modifier = Modifier.size(46.dp),
                         colors = IconButtonDefaults.filledIconButtonColors(
@@ -386,7 +504,9 @@ private fun JarvisApp(
                             color = JarvisPrimary,
                             strokeWidth = 2.dp
                         )
+
                         Spacer(Modifier.width(10.dp))
+
                         Text(
                             "JARVIS přemýšlí…",
                             color = JarvisSecondary,
@@ -400,7 +520,9 @@ private fun JarvisApp(
 
     if (showSettings) {
         AlertDialog(
-            onDismissRequest = { showSettings = false },
+            onDismissRequest = {
+                showSettings = false
+            },
             containerColor = JarvisSurface,
             title = {
                 Text(
@@ -410,19 +532,23 @@ private fun JarvisApp(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         "Vlož svůj Gemini API klíč. JARVIS ho uloží zašifrovaně pomocí Android Keystore.",
                         color = JarvisSecondary,
                         fontSize = 13.sp
-                    )
-
-                    OutlinedTextField(
+                    )                    OutlinedTextField(
                         value = apiKeyInput,
                         onValueChange = { apiKeyInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Gemini API klíč") },
-                        placeholder = { Text("AIza…") },
+                        label = {
+                            Text("Gemini API klíč")
+                        },
+                        placeholder = {
+                            Text("AIza…")
+                        },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -458,11 +584,16 @@ private fun JarvisApp(
                     },
                     enabled = apiKeyInput.isNotBlank()
                 ) {
-                    Text("ULOŽIT", color = JarvisPrimary)
+                    Text(
+                        "ULOŽIT",
+                        color = JarvisPrimary
+                    )
                 }
             },
             dismissButton = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (apiKeyConfigured) {
                         TextButton(
                             onClick = {
@@ -472,12 +603,22 @@ private fun JarvisApp(
                                 showSettings = false
                             }
                         ) {
-                            Text("ODSTRANIT KLÍČ", color = Color(0xFFFF7B86))
+                            Text(
+                                "ODSTRANIT KLÍČ",
+                                color = Color(0xFFFF7B86)
+                            )
                         }
                     }
 
-                    TextButton(onClick = { showSettings = false }) {
-                        Text("ZAVŘÍT", color = JarvisSecondary)
+                    TextButton(
+                        onClick = {
+                            showSettings = false
+                        }
+                    ) {
+                        Text(
+                            "ZAVŘÍT",
+                            color = JarvisSecondary
+                        )
                     }
                 }
             }
@@ -489,10 +630,16 @@ private fun JarvisApp(
 private fun MessageBubble(message: ChatMessage) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (message.isUser) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (message.isUser)
+            Arrangement.End
+        else
+            Arrangement.Start
     ) {
         Surface(
-            color = if (message.isUser) Color(0xFF12334A) else JarvisSurface,
+            color = if (message.isUser)
+                Color(0xFF12334A)
+            else
+                JarvisSurface,
             shape = RoundedCornerShape(
                 topStart = 18.dp,
                 topEnd = 18.dp,
@@ -502,7 +649,10 @@ private fun MessageBubble(message: ChatMessage) {
             modifier = Modifier.widthIn(max = 330.dp)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)
+                modifier = Modifier.padding(
+                    horizontal = 15.dp,
+                    vertical = 12.dp
+                )
             ) {
                 Text(
                     if (message.isUser) "TY" else "JARVIS",
