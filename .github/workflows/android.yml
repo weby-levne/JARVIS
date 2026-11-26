@@ -2,7 +2,8 @@ name: JARVIS Android Build
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-            - name: Setup Gradle
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
