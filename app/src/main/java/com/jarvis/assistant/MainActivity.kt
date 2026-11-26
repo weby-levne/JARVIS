@@ -539,7 +539,9 @@ private fun JarvisApp(
                         "Vlož svůj Gemini API klíč. JARVIS ho uloží zašifrovaně pomocí Android Keystore.",
                         color = JarvisSecondary,
                         fontSize = 13.sp
-                    )                    OutlinedTextField(
+                    )
+
+                    OutlinedTextField(
                         value = apiKeyInput,
                         onValueChange = { apiKeyInput = it },
                         modifier = Modifier.fillMaxWidth(),
