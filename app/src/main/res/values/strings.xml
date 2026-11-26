@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="assistant_name">JARVIS</string>
+    <string name="assistant_subtitle">PERSONAL AI ASSISTANT</string>
+    <string name="voice_activation_phrase">Hey Jarvis</string>
+    <string name="listening">Naslouchám…</string>
+    <string name="processing">Přemýšlím…</string>
+    <string name="offline">Offline režim</string>
+    <string name="online">Online režim</string>
+    <string name="microphone_permission">JARVIS potřebuje přístup k mikrofonu pro hlasové ovládání.</string>
+    <string name="contacts_permission">JARVIS potřebuje přístup ke kontaktům pro vyhledávání osob.</string>
+    <string name="notification_channel_name">JARVIS hlasový asistent</string>
+    <string name="notification_channel_description">Stav hlasového asistenta JARVIS.</string>
+</resources>
